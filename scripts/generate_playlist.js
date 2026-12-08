@@ -19,12 +19,26 @@
  *       或 npm run generate-playlist
  */
 
-const { exec } = require('child_process');
+const { exec, execFile } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const util = require('util');
 const execAsync = util.promisify(exec);
+const {
+  detectFfmpegBin,
+  detectLameBin,
+  stripMp3Tags,
+} = require('./lib/http_range');
+
+function execFileAsync(bin, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, opts, (err, stdout, stderr) => {
+      if (err) return reject(new Error(`${err.message}: ${(stderr || '').slice(0, 300)}`));
+      resolve({ stdout, stderr });
+    });
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Config
@@ -97,21 +111,12 @@ function detectMmxBin() {
   return 'mmx';  // 兜底走 PATH
 }
 
-function detectLameBin() {
-  // 优先用项目内 node-lame 的 vendored lame（与 server.js 现有做法一致）
-  const vendored = path.join(PROJECT_ROOT, 'node_modules', 'node-lame', 'vendor', 'lame', 'linux-x64', 'lame');
-  if (fs.existsSync(vendored)) return vendored;
-  try {
-    const found = require('child_process').execSync('which lame', { encoding: 'utf8' }).trim();
-    if (found) return found;
-  } catch {}
-  return 'lame';
-}
-
 const MMX_PATH = detectMmxBin();
-const LAME_BIN = detectLameBin();
+const FFMPEG_BIN = detectFfmpegBin();
+const LAME_BIN = detectLameBin(PROJECT_ROOT) || 'lame';
 const LAME_LIB_DIR = path.join(PROJECT_ROOT, 'node_modules', 'node-lame', 'vendor', 'lame', 'linux-x64', 'lib');
 const MONO2STEREO_PATH = path.join(PROJECT_ROOT, 'scripts', 'mono2stereo.js');
+const LOUDNORM_FILTER = 'loudnorm=I=-16:TP=-1.5:LRA=11';
 
 function log(...args) { console.log(`[playlist ${new Date().toISOString()}]`, ...args); }
 
@@ -193,16 +198,36 @@ async function ttsApi(text, outPath, timeoutMs = 30000) {
 }
 
 // Transcode a downloaded NCM song to match the intro's encoding parameters
-// (128kbps 44.1kHz stereo). Avoids decoder sync loss on ESP32 when the
-// stitched file has a parameter discontinuity (NCM: 320kbps 48kHz mono;
-// intro: 128kbps 44.1kHz stereo).
+// (128kbps CBR 44.1kHz stereo, -16 LUFS EBU R128 loudness). Avoids decoder sync
+// loss and volume jumps on ESP32 at the intro → song transition.
 async function normalizeSongToMatchIntro(srcPath, dstPath) {
+  if (FFMPEG_BIN) {
+    try {
+      log(`    normalizing song → 128kbps 44.1kHz stereo (-16 LUFS via ffmpeg)…`);
+      await execFileAsync(FFMPEG_BIN, [
+        '-y', '-v', 'error',
+        '-i', srcPath,
+        '-af', LOUDNORM_FILTER,
+        '-ac', '2',
+        '-ar', '44100',
+        '-b:a', '128k',
+        '-write_xing', '0',
+        '-map_metadata', '-1',
+        '-f', 'mp3',
+        dstPath,
+      ], { timeout: 60000 });
+      if (fs.existsSync(dstPath) && fs.statSync(dstPath).size > 1000) return true;
+    } catch (e) {
+      log('    ffmpeg song normalize failed, falling back to lame:', e.message.slice(0, 200));
+    }
+  }
+
   const tmpWav = srcPath + '.norm.wav';
   try {
     const env = Object.assign({}, process.env, {
       LD_LIBRARY_PATH: LAME_LIB_DIR + ':' + (process.env.LD_LIBRARY_PATH || ''),
     });
-    log(`    normalizing song → 128kbps 44.1kHz stereo…`);
+    log(`    normalizing song → 128kbps 44.1kHz stereo (lame fallback)…`);
     await execAsync(`${LAME_BIN} --decode ${JSON.stringify(srcPath)} ${JSON.stringify(tmpWav)}`, { env, timeout: 60000 });
     await execAsync(`${LAME_BIN} -b 128 -m s --resample 44.1 ${JSON.stringify(tmpWav)} ${JSON.stringify(dstPath)}`, { env, timeout: 60000 });
     return fs.existsSync(dstPath) && fs.statSync(dstPath).size > 1000;
@@ -215,6 +240,26 @@ async function normalizeSongToMatchIntro(srcPath, dstPath) {
 }
 
 async function transcodeToStereo(srcPath, dstPath) {
+  if (FFMPEG_BIN) {
+    try {
+      await execFileAsync(FFMPEG_BIN, [
+        '-y', '-v', 'error',
+        '-i', srcPath,
+        '-af', LOUDNORM_FILTER,
+        '-ac', '2',
+        '-ar', '44100',
+        '-b:a', '128k',
+        '-write_xing', '0',
+        '-map_metadata', '-1',
+        '-f', 'mp3',
+        dstPath,
+      ], { timeout: 30000 });
+      if (fs.existsSync(dstPath) && fs.statSync(dstPath).size > 1000) return true;
+    } catch (e) {
+      log('ffmpeg transcode failed, falling back to lame:', e.message.slice(0, 200));
+    }
+  }
+
   // mmx 返回 32kHz mono MP3；ESP32 I2S mixer 需要 44.1kHz stereo MP3
   const tmpWav = srcPath + '.wav';
   const tmpStereo = srcPath + '.st.wav';
@@ -760,8 +805,8 @@ Summer | 久石让 | 窗外的阳光像蜂蜜一样黏在川川的睫毛上，�
         reportProgress({ progress: { failed } });
         continue;
       }
-      const introBuf = fs.readFileSync(introFile);
-      const songBuf = fs.readFileSync(songNormalized);
+      const introBuf = stripMp3Tags(fs.readFileSync(introFile));
+      const songBuf = stripMp3Tags(fs.readFileSync(songNormalized));
       fs.writeFileSync(stitchedFile, Buffer.concat([introBuf, songBuf]));
       try { fs.unlinkSync(songNormalized); } catch {}
     } catch (e) {

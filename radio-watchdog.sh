@@ -36,11 +36,20 @@ last_restart=0
 while :; do
   # Pgrep -f matches the full command line, so it sees "node server.js"
   # regardless of cwd. This is what we want.
-  if pgrep -f "node server.js" > /dev/null 2>&1; then
+  if pgrep -f "^node server\.js" > /dev/null 2>&1; then
     # Healthy. Sleep in small slices so a SIGTERM during shutdown has a
     # chance to be observed within ~5s.
     sleep 5
     continue
+  fi
+
+  # 如果 restart.sh 正在持有重启锁，说明是一次计划内重启，直接跳过本轮
+  LOCK_FILE="$PROJ/.radio_playlist/.restart.lock"
+  if command -v flock >/dev/null 2>&1 && [ -f "$LOCK_FILE" ]; then
+    if ! flock -n "$LOCK_FILE" true 2>/dev/null; then
+      sleep 2
+      continue
+    fi
   fi
 
   now=$(date +%s)

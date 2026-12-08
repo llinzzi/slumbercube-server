@@ -13,7 +13,22 @@ process.env.TZ = 'Asia/Shanghai';
 
 const express = require('express');
 const fs = require('fs');
-const path = require('path');// Device readings storage (temperature + humidity per device per timestamp)
+const path = require('path');
+const {
+  makeFileEtag,
+  sendBufferWithRange,
+  streamFileSliceWithRange,
+  streamFileWithRange,
+  findMp3AudioRange,
+  stripMp3Tags,
+  atomicWriteFileSync,
+  atomicWriteFile,
+  detectFfmpegBin,
+  detectLameBin,
+} = require('./scripts/lib/http_range');
+const FFMPEG_BIN = detectFfmpegBin();
+const LAME_BIN_PATH = detectLameBin(__dirname);
+// Device readings storage (temperature + humidity per device per timestamp)
 // Stored as JSON file: config/device_readings.json
 // Format: [{device_id, ts (ISO), temperature, humidity, source}]
 const DEVICE_READINGS_FILE = path.join(__dirname, 'config', 'device_readings.json');
@@ -77,10 +92,11 @@ function saveDeviceReadings(force) {
   if (_readingsSaveTimer) { clearTimeout(_readingsSaveTimer); _readingsSaveTimer = null; }
   _readingsDirty = false;
   _readingsSavedAt = Date.now();
-  fs.writeFile(DEVICE_READINGS_FILE,
-    JSON.stringify({ device_readings: allDeviceReadings() }, null, 2), 'utf-8',
-    function (err) {
-      if (err) { _readingsDirty = true; console.error('[readings] save failed:', err.message); }
+  atomicWriteFile(DEVICE_READINGS_FILE,
+    JSON.stringify({ device_readings: allDeviceReadings() }, null, 2), 'utf-8')
+    .catch(function (err) {
+      _readingsDirty = true;
+      console.error('[readings] save failed:', err.message);
     });
 }
 
@@ -88,7 +104,7 @@ function saveDeviceReadings(force) {
 function flushDeviceReadings() {
   if (!_readingsDirty) return;
   try {
-    fs.writeFileSync(DEVICE_READINGS_FILE,
+    atomicWriteFileSync(DEVICE_READINGS_FILE,
       JSON.stringify({ device_readings: allDeviceReadings() }, null, 2), 'utf-8');
     _readingsDirty = false;
   } catch (e) { console.error('[readings] flush failed:', e.message); }
@@ -259,8 +275,7 @@ function loadSettings() {
 }
 
 function saveSettings(next) {
-  fs.mkdirSync(path.dirname(SETTINGS_FILE), { recursive: true });
-  fs.writeFileSync(SETTINGS_FILE, JSON.stringify(next, null, 2));
+  atomicWriteFileSync(SETTINGS_FILE, JSON.stringify(next, null, 2));
   _settings = next;
   // Bust caches that depend on settings
   _weatherCache = null;
@@ -286,8 +301,7 @@ function loadWeatherConfig() {
 }
 
 function saveWeatherConfig(cfg) {
-  fs.mkdirSync(path.dirname(WEATHER_CONFIG_FILE), { recursive: true });
-  fs.writeFileSync(WEATHER_CONFIG_FILE, JSON.stringify(cfg, null, 2));
+  atomicWriteFileSync(WEATHER_CONFIG_FILE, JSON.stringify(cfg, null, 2));
 }
 
 // Re-read on every call so /api/weather/location POST takes effect immediately
@@ -353,7 +367,7 @@ function loadState() {
 
 function saveState() {
   try {
-    fs.writeFileSync(STATE_FILE, JSON.stringify({ volume: currentVolume }));
+    atomicWriteFileSync(STATE_FILE, JSON.stringify({ volume: currentVolume }));
   } catch (e) { console.error('saveState error:', e.message); }
 }
 
@@ -493,17 +507,24 @@ function synthesizeIntro(text, songName = '未知') {
         15000
       );
 
-      // Transcode
-      const lameBin = path.join(__dirname, 'node_modules', 'node-lame', 'vendor', 'lame', 'linux-x64', 'lame');
-      const libDir = path.join(__dirname, 'node_modules', 'node-lame', 'vendor', 'lame', 'linux-x64', 'lib');
-      if (fs.existsSync(lameBin)) {
+      // Transcode: prefer single-pass ffmpeg with EBU R128 loudnorm (works on
+      // macOS + Linux, zero temp stereo WAV, consistent bedside loudness); fall
+      // back to vendored/system lame if ffmpeg is absent.
+      if (FFMPEG_BIN) {
+        await execAsync(
+          `${JSON.stringify(FFMPEG_BIN)} -y -v error -i ${JSON.stringify(rawWav)} ` +
+          `-af "loudnorm=I=-16:TP=-1.5:LRA=11" -ac 2 -ar 44100 -b:a 128k ` +
+          `-write_xing 0 -map_metadata -1 ${JSON.stringify(outMp3)}`,
+          20000
+        );
+      } else if (LAME_BIN_PATH) {
+        const libDir = path.join(__dirname, 'node_modules', 'node-lame', 'vendor', 'lame', 'linux-x64', 'lib');
         const env = Object.assign({}, process.env, { LD_LIBRARY_PATH: libDir + ':' + (process.env.LD_LIBRARY_PATH || '') });
         const monoScript = path.join(__dirname, 'scripts', 'mono2stereo.js');
-        await execAsync(`node "${monoScript}" "${rawWav}" "${stereoWav}"`, 10000);
-        await execAsyncEnv(`"${lameBin}" --quiet --resample 44.1 -m s --scale ${TTS_GAIN} "${stereoWav}" "${outMp3}"`, env, 15000);
+        await execAsync(`node ${JSON.stringify(monoScript)} ${JSON.stringify(rawWav)} ${JSON.stringify(stereoWav)}`, 10000);
+        await execAsyncEnv(`${JSON.stringify(LAME_BIN_PATH)} --quiet -b 128 --resample 44.1 -m s --scale ${TTS_GAIN} ${JSON.stringify(stereoWav)} ${JSON.stringify(outMp3)}`, env, 15000);
       } else {
-        // No lame — use raw WAV
-        fs.renameSync(rawWav, outMp3);
+        throw new Error('Neither ffmpeg nor lame is installed for MP3 transcoding');
       }
 
       const buf = fs.readFileSync(outMp3);
@@ -1350,7 +1371,7 @@ app.post('/api/reshuffle', (req, res) => {
 // Fallback:  playlist 缺失/过期
 //            → 走旧的实时 AI 选歌 + intro 缓存逻辑（保留兼容性）
 //            → 后台触发一次 generate_playlist.js 补齐下一次播放
-app.get('/api/esp', async (req, res) => {
+async function handleEspDefault(req, res) {
   const proto = req.headers['x-forwarded-proto'] || req.protocol;
   const host = req.headers['x-forwarded-host'] || req.headers.host;
   const base = `${proto}://${host}`;
@@ -1582,7 +1603,9 @@ app.get('/api/esp', async (req, res) => {
   } else {
     res.json({ song: selected, url, volume: currentVolume });
   }
-});
+}
+
+app.get('/api/esp', handleEspDefault);
 
 // ---------------------------------------------------------------
 // /api/esp/:deviceId — device-specific playlist cursor
@@ -1612,8 +1635,8 @@ app.get('/api/esp/:deviceId', async (req, res) => {
 
   const pl = loadCurrentPlaylist();
   if (!isPlaylistFresh(pl) || !pl.songs || pl.songs.length === 0) {
-    // No playlist — fallback to shared /api/esp behavior
-    return app.handle(req, res);
+    // No playlist — fallback directly to shared /api/esp handler (avoid app.handle recursion)
+    return handleEspDefault(req, res);
   }
 
   // Get or create per-device cursor
@@ -1858,7 +1881,7 @@ function servePlaylistFile(req, res, type) {
   // Match: /audio/playlist-<type>/<stamp>/<file>
   // Stamp = YYYYMMDDHHMM (12 digits); accept up to 14 for legacy compatibility
   const m = req.url.match(new RegExp(`^\\/audio\\/playlist-${type}\\/([0-9]{12,14})\\/(.+)$`));
-  if (!m || req.method !== 'GET') return false;
+  if (!m || (req.method !== 'GET' && req.method !== 'HEAD')) return false;
   const stamp = m[1];
   const file = m[2];
   // Prevent path traversal
@@ -1872,33 +1895,32 @@ function servePlaylistFile(req, res, type) {
     res.writeHead(404); res.end('not found'); return true;
   }
   const stat = fs.statSync(filePath);
-  res.writeHead(200, {
+  streamFileWithRange(req, res, filePath, stat, {
     'Content-Type': 'audio/mpeg',
-    'Content-Length': stat.size,
-    'Accept-Ranges': 'bytes',
     'Cache-Control': 'public, max-age=7200',  // 2h, matches playlist TTL
+    'ETag': makeFileEtag(stat),
+    'Last-Modified': stat.mtime.toUTCString(),
+  }, (readStream, info) => {
+    let streamEntry = _activeStreams.get(filePath);
+    if (!streamEntry || info.start === 0) {
+      streamEntry = { bytesWritten: info.start, totalBytes: stat.size, startTime: Date.now() };
+      _activeStreams.set(filePath, streamEntry);
+    } else {
+      streamEntry.totalBytes = stat.size;
+      streamEntry.bytesWritten = Math.max(streamEntry.bytesWritten, info.start);
+    }
+    readStream.on('data', chunk => {
+      streamEntry.bytesWritten += chunk.length;
+    });
+    readStream.on('end', () => {
+      if (info.end >= stat.size - 1) {
+        streamEntry.bytesWritten = streamEntry.totalBytes || stat.size;
+      }
+    });
+    readStream.on('error', () => {
+      _activeStreams.delete(filePath);
+    });
   });
-  const readStream = fs.createReadStream(filePath);
-  let streamEntry = _activeStreams.get(filePath);
-  if (!streamEntry) {
-    streamEntry = { bytesWritten: 0, totalBytes: stat.size, startTime: Date.now() };
-    _activeStreams.set(filePath, streamEntry);
-  } else {
-    // Re-started stream for same file (e.g., reconnect)
-    streamEntry.bytesWritten = 0;
-    streamEntry.startTime = Date.now();
-    streamEntry.totalBytes = stat.size;
-  }
-  readStream.on('data', chunk => {
-    streamEntry.bytesWritten += chunk.length;
-  });
-  readStream.on('end', () => {
-    streamEntry.bytesWritten = streamEntry.totalBytes || stat.size;
-  });
-  readStream.on('error', () => {
-    _activeStreams.delete(filePath);
-  });
-  readStream.pipe(res);
   return true;
 }
 
@@ -3184,41 +3206,24 @@ app.get('/api/netease/album/:id', (req, res) => {
 // ---------------------------------------------------------------
 // HTTP server intercept — raw file serving
 // ---------------------------------------------------------------
-const server = http.createServer(async (req, res) => {
-  if (req.url === '/audio/local/playlist' && req.method === 'GET') return handleLocalRadioPlay(req, res);
-
-  // Playlist static files (pre-generated intros and stitched tracks)
-  if (servePlaylistFile(req, res, 'stitched')) return;
-  if (servePlaylistFile(req, res, 'intro')) return;
-
-  // Track endpoint: stream the raw file (no ID3 stripping, no transcoding, no ICY).
-  // Uses HTTP/1.1 with keep-alive so browsers can seek/Range-request properly.
-  // Unicode-normalize for filename comparison (macOS uses NFD, Linux uses NFC).
-// ESP might receive a URL with macOS-encoded name while 105 stores NFC names.
+// Module-scoped song lookup cache (was previously recreated inside createServer
+// on every single request, causing a synchronous full-directory scan per hit).
 function unicodeNormalize(s) {
   return s.normalize ? s.normalize('NFC') : s;
 }
 
-// Pre-compute a normalized lookup table for all songs on disk.
-// Recomputed lazily via TTL to avoid drift after MP3 additions.
 const _lookupCache = { at: 0, map: null };
 const LOOKUP_TTL_MS = 30 * 1000;
 function buildSongLookup() {
-  // Returns Map<normalizedName, absolutePath>
-  // Single-library mode — walk STATIONS_DIR directly (no nested station dirs).
   const map = new Map();
-  // Older playlists used the logical song title (for example `Mary`) while
-  // downloaded files include the artist (`Mary - Big Thief.mp3`). Keep a
-  // title alias only when it resolves to exactly one file, so stale playlists
-  // remain playable without choosing arbitrarily between duplicate titles.
   const titleAliases = new Map();
   const STATIONS_ROOT = process.env.STATIONS_ROOT || STATIONS_DIR;
   if (!fs.existsSync(STATIONS_ROOT)) return map;
   for (const f of fs.readdirSync(STATIONS_ROOT)) {
     if (!f.toLowerCase().endsWith('.mp3')) continue;
-    const base = f.slice(0, -4);  // strip .mp3
+    const base = f.slice(0, -4);
     const norm = unicodeNormalize(base);
-    if (!map.has(norm)) map.set(norm, path.join(STATIONS_ROOT, f));  // first match wins
+    if (!map.has(norm)) map.set(norm, path.join(STATIONS_ROOT, f));
     const separator = base.lastIndexOf(' - ');
     if (separator > 0) {
       const title = unicodeNormalize(base.slice(0, separator));
@@ -3240,65 +3245,139 @@ function getSongLookup() {
   return _lookupCache.map;
 }
 
-const trackMatch = req.url.match(/^\/audio\/local\/track\/(.+)$/);
-  if (trackMatch && req.method === 'GET') {
+// Bounded LRU cache of cleaned (and optionally TTS-prepended) track buffers so
+// 200 and 206 Range requests always share byte-identical offsets and mid-track
+// ESP32 reconnects avoid re-reading / re-cleaning the MP3 from disk.
+const _trackBufCache = new Map(); // cacheKey -> { buf, mtimeMs, at }
+const TRACK_BUF_CACHE_MAX = 3;
+const TRACK_BUF_CACHE_TTL_MS = 10 * 60 * 1000;
+
+function getCachedTrackBuf(key, mtimeMs) {
+  const entry = _trackBufCache.get(key);
+  if (!entry) return null;
+  if (entry.mtimeMs !== mtimeMs || Date.now() - entry.at > TRACK_BUF_CACHE_TTL_MS) {
+    _trackBufCache.delete(key);
+    return null;
+  }
+  // Refresh LRU recency
+  _trackBufCache.delete(key);
+  entry.at = Date.now();
+  _trackBufCache.set(key, entry);
+  return entry.buf;
+}
+
+function setCachedTrackBuf(key, buf, mtimeMs) {
+  if (_trackBufCache.has(key)) _trackBufCache.delete(key);
+  while (_trackBufCache.size >= TRACK_BUF_CACHE_MAX) {
+    const oldestKey = _trackBufCache.keys().next().value;
+    _trackBufCache.delete(oldestKey);
+  }
+  _trackBufCache.set(key, { buf, mtimeMs, at: Date.now() });
+}
+
+// Lightweight metadata cache of clean MP3 audio byte bounds [start, end] so
+// non-TTS tracks stream zero-copy directly from disk without buffering multi-MB
+// files into Node.js RAM.
+const _mp3RangeCache = new Map(); // fp -> { start, end, mtimeMs, size }
+const MP3_RANGE_CACHE_MAX = 512;
+
+async function getMp3AudioRange(fp, stat) {
+  const cached = _mp3RangeCache.get(fp);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached;
+  }
+  const range = await findMp3AudioRange(fp, stat.size);
+  if (_mp3RangeCache.size >= MP3_RANGE_CACHE_MAX) {
+    const oldestKey = _mp3RangeCache.keys().next().value;
+    _mp3RangeCache.delete(oldestKey);
+  }
+  const entry = { start: range.start, end: range.end, mtimeMs: stat.mtimeMs, size: stat.size };
+  _mp3RangeCache.set(fp, entry);
+  return entry;
+}
+
+const server = http.createServer(async (req, res) => {
+  if (req.url === '/audio/local/playlist' && req.method === 'GET') return handleLocalRadioPlay(req, res);
+
+  // Playlist static files (pre-generated intros and stitched tracks)
+  if (servePlaylistFile(req, res, 'stitched')) return;
+  if (servePlaylistFile(req, res, 'intro')) return;
+
+  const trackMatch = req.url.match(/^\/audio\/local\/track\/(.+)$/);
+  if (trackMatch && (req.method === 'GET' || req.method === 'HEAD')) {
     let name;
     try {
-      name = decodeURIComponent(trackMatch[1]);
+      name = decodeURIComponent(trackMatch[1].split('?')[0]);
     } catch (e) {
       res.writeHead(400, { 'Content-Type': 'text/plain' });
       res.end('Bad Request: malformed URI');
       return;
     }
-    // Search across ALL stations — the song may exist in another station
-    // than currentLocalStation (ESP keeps stale URL after user switches stations).
-    // Also handles NFD/NFC filename mismatch (macOS uses NFD, Linux uses NFC).
+
     const lookup = getSongLookup();
     const normName = unicodeNormalize(name);
     let fp = lookup.get(normName);
     if (!fp && currentLocalStation) {
-      // Fallback: try current station's dir directly
       const candidate = path.join(currentLocalStation.dir, name + '.mp3');
       if (fs.existsSync(candidate)) fp = candidate;
     }
     if (!fp) {
       res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('Track not found'); return;
     }
-    const stat = fs.statSync(fp);
-    const fileSize = stat.size;
-    const range = req.headers['range'];
 
-    res.setHeader('Content-Type', 'audio/mpeg');
-    res.setHeader('Cache-Control', 'no-cache');
+    let stat;
+    try {
+      stat = await fs.promises.stat(fp);
+    } catch (e) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('Track not found'); return;
+    }
 
-    // When TTS intro is enabled, skip Range support — we serve intro+song
-    // as one blob so the browser gets the full intro before the song.
-    // Also skip when no station is set.
-    if (!range || isTtsActive()) {
-      // Full-file path: strip ID3v2 header, ID3v1 trailer, and encoder padding
-      // (0xAA / 0x55 / 0x00 runs after the last valid MP3 frame). These are the
-      // most common source of "clicking / pop / hiss at the end of a track"
-      // symptoms on I2S DACs, since the decoder happily treats non-frame bytes
-      // as audio until it re-syncs.
-      let clean;
+    const ttsOn = isTtsActive();
+
+    // Fast path: when TTS intro prepend is disabled, stream the clean MP3 audio
+    // slice zero-copy directly from disk (reads <=4 KB header/tail instead of
+    // loading 10-50 MB tracks into RAM).
+    if (!ttsOn) {
+      let range;
       try {
-        clean = currentLocalStation._cleanAudio(fs.readFileSync(fp));
+        range = await getMp3AudioRange(fp, stat);
+      } catch (e) {
+        res.writeHead(500, { 'Content-Type': 'text/plain' }); res.end('Read error'); return;
+      }
+      streamFileSliceWithRange(req, res, fp, range.start, range.end, {
+        'Content-Type': 'audio/mpeg',
+        'Cache-Control': 'no-cache',
+        'ETag': makeFileEtag(stat, range.start, range.end),
+        'Last-Modified': stat.mtime.toUTCString(),
+      });
+      return;
+    }
+
+    const hasRange = Boolean(req.headers['range']);
+    const cacheKey = `${fp}|tts=1`;
+    let payload = getCachedTrackBuf(cacheKey, stat.mtimeMs);
+
+    if (!payload) {
+      let rawBuf;
+      try {
+        rawBuf = await fs.promises.readFile(fp);
       } catch (e) {
         res.writeHead(500, { 'Content-Type': 'text/plain' }); res.end('Read error'); return;
       }
 
-      // TTS intro prepend — use pre-generated buffer if available
-      if (isTtsActive()) {
-        let introBuf = null;
+      // Clean ID3 tags & trailing padding (safe even if currentLocalStation is null)
+      let clean = (currentLocalStation && typeof currentLocalStation._cleanAudio === 'function')
+        ? currentLocalStation._cleanAudio(rawBuf)
+        : stripMp3Tags(rawBuf);
 
-        // 1) Fast path: pre-generated buffer from /api/esp
+      // TTS intro prepend (only on initial non-Range GET when no cached buffer exists)
+      if (!hasRange && req.method === 'GET') {
+        let introBuf = null;
         if (introBufferCache[name]) {
           introBuf = introBufferCache[name];
           delete introBufferCache[name];
           console.log(`[tts] Using pre-generated buffer for: ${name}`);
         } else if (introBufferCache._pending && introBufferCache._pending.has(name)) {
-          // 2) Buffer is still generating — wait up to 25 seconds for it
-          // (intro gen = mmx text + mmx speech + lame transcode, can take 5-15s under load)
           console.log(`[tts] Waiting for pending buffer: ${name}`);
           const waitStart = Date.now();
           while (introBufferCache._pending.has(name) && Date.now() - waitStart < 25000) {
@@ -3311,11 +3390,9 @@ const trackMatch = req.url.match(/^\/audio\/local\/track\/(.+)$/);
           }
         }
 
-        // 3) Slow path: generate on-the-fly (web preview only)
-        // ESP32 has 15s timeout — generating here would block >5s, so skip for ESP
         if (!introBuf) {
-          // Detect ESP request: HTTP/1.0 (no keepalive) from audio_http_stream
-          const isEsp = req.httpVersion === '1.0' || (req.headers['user-agent'] || '').includes('esp');
+          // Case-insensitive ESP detection (ESP-IDF sends "ESP32 HTTP Client/1.0" over HTTP/1.1)
+          const isEsp = req.httpVersion === '1.0' || /esp/i.test(req.headers['user-agent'] || '');
           if (isEsp) {
             console.log(`[tts] ESP request, no buffer ready — skipping intro, sending song only`);
           } else {
@@ -3326,34 +3403,29 @@ const trackMatch = req.url.match(/^\/audio\/local\/track\/(.+)$/);
         }
 
         if (introBuf) {
-          clean = Buffer.concat([introBuf, clean]);
+          clean = Buffer.concat([stripMp3Tags(introBuf), clean]);
         }
       }
 
-      res.statusCode = 200;
-      res.setHeader('Content-Length', clean.length);
-      res.end(clean);
-      return;
+      payload = clean;
+      setCachedTrackBuf(cacheKey, payload, stat.mtimeMs);
     }
 
-    // Range requests for raw file (only when TTS is off)
-    const m = /^bytes=(\d*)-(\d*)$/.exec(range);
-    if (m) {
-      const start = m[1] ? parseInt(m[1], 10) : 0;
-      const end   = m[2] ? parseInt(m[2], 10) : fileSize - 1;
-      if (start >= 0 && end < fileSize && start <= end) {
-        res.statusCode = 206;
-        res.setHeader('Accept-Ranges', 'bytes');
-        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
-        res.setHeader('Content-Length', end - start + 1);
-        fs.createReadStream(fp, { start, end }).pipe(res);
-        return;
-      }
-    }
+    sendBufferWithRange(req, res, payload, {
+      'Content-Type': 'audio/mpeg',
+      'Cache-Control': 'no-cache',
+      'ETag': makeFileEtag(stat, 0, payload.length - 1),
+      'Last-Modified': stat.mtime.toUTCString(),
+    });
+    return;
   }
 
   app(req, res);
 });
+
+// Keep-alive & header timeouts tuned for LAN audio streaming clients (ESP32 + browser)
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 70000;
 
 function handleLocalRadioPlay(req, res) {
   if (!currentLocalStation || currentLocalStation.files.length === 0) {

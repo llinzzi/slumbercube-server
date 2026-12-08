@@ -29,8 +29,22 @@ const fs = require('fs');
 const path = require('path');
 const https = require('https');
 const zlib = require('zlib');
-const { exec } = require('child_process');
+const { exec, execFile } = require('child_process');
 const os = require('os');
+const {
+  detectFfmpegBin,
+  detectLameBin,
+  stripMp3Tags,
+} = require('./lib/http_range');
+
+function execFileAsync(bin, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, opts, (err, stdout, stderr) => {
+      if (err) return reject(new Error(`${err.message}: ${(stderr || '').slice(0, 300)}`));
+      resolve({ stdout, stderr });
+    });
+  });
+}
 
 // ---------------------------------------------------------------
 // Central runtime settings — shared with server.js. Read from
@@ -116,24 +130,16 @@ function detectMmxBin() {
   return 'mmx';
 }
 
-function detectLameBin() {
-  const vendored = path.join(PROJECT_ROOT, 'node_modules', 'node-lame', 'vendor', 'lame', 'linux-x64', 'lame');
-  if (fs.existsSync(vendored)) return vendored;
-  try {
-    const found = require('child_process').execSync('which lame', { encoding: 'utf8' }).trim();
-    if (found) return found;
-  } catch {}
-  return 'lame';
-}
-
 const MMX_PATH = detectMmxBin();
-const LAME_BIN = detectLameBin();
+const FFMPEG_BIN = detectFfmpegBin();
+const LAME_BIN = detectLameBin(PROJECT_ROOT) || 'lame';
 const LAME_LIB_DIR = path.join(PROJECT_ROOT, 'node_modules', 'node-lame', 'vendor', 'lame', 'linux-x64', 'lib');
 const MONO2STEREO_PATH = path.join(PROJECT_ROOT, 'scripts', 'mono2stereo.js');
 const TTS_VOICE = 'Chinese (Mandarin)_Male_Announcer';
 // Boost TTS intro audio so it's not drowned out by the song. Applied during
-// the lame re-encode step via --scale. 1.0 = unchanged, 1.20 = +20% (default).
+// the lame fallback re-encode step via --scale (ffmpeg uses EBU R128 loudnorm).
 const TTS_GAIN = 1.20;
+const LOUDNORM_FILTER = 'loudnorm=I=-16:TP=-1.5:LRA=11';
 
 // ----------------------------------------------------------------
 // Intro-prompt config — editable from the admin UI. Persisted to
@@ -686,21 +692,37 @@ async function ttsApi(text, outPath, timeoutMs = 30000) {
 }
 
 // Transcode a downloaded NCM song to the same parameters as the TTS
-// intro (128kbps 44100Hz stereo), so the stitched file has consistent
-// encoding throughout. Without this, the ESP32 decoder may fail at the
-// transition point when the song has different bitrate/sample-rate/channel
-// (common: 320kbps 48kHz mono from NCM vs 128kbps 44.1kHz stereo intro).
+// intro (128kbps CBR 44100Hz stereo, -16 LUFS EBU R128 loudness), so
+// the stitched file has consistent encoding and perceived loudness
+// throughout without intermediate temp WAV files.
 async function normalizeSongToMatchIntro(srcPath, dstPath) {
+  if (FFMPEG_BIN) {
+    try {
+      log(`    normalizing song → 128kbps 44.1kHz stereo (-16 LUFS via ffmpeg)…`);
+      await execFileAsync(FFMPEG_BIN, [
+        '-y', '-v', 'error',
+        '-i', srcPath,
+        '-af', LOUDNORM_FILTER,
+        '-ac', '2',
+        '-ar', '44100',
+        '-b:a', '128k',
+        '-write_xing', '0',
+        '-map_metadata', '-1',
+        '-f', 'mp3',
+        dstPath,
+      ], { timeout: 60000 });
+      if (fs.existsSync(dstPath) && fs.statSync(dstPath).size > 1000) return true;
+    } catch (e) {
+      log('    ffmpeg song normalize failed, falling back to lame:', e.message.slice(0, 200));
+    }
+  }
+
   const tmpWav = srcPath + '.norm.wav';
   try {
     const env = Object.assign({}, process.env, {
       LD_LIBRARY_PATH: LAME_LIB_DIR + ':' + (process.env.LD_LIBRARY_PATH || ''),
     });
-    log(`    normalizing song → 128kbps 44.1kHz stereo…`);
-    // Decode to PCM, then re-encode with LAME -m s (forced stereo).
-    // LAME handles mono→stereo internally, so no separate mono2stereo
-    // step is needed — and this avoids the "Input is not mono" error
-    // on songs that are already stereo.
+    log(`    normalizing song → 128kbps 44.1kHz stereo (lame fallback)…`);
     await execAsync(`${LAME_BIN} --decode ${JSON.stringify(srcPath)} ${JSON.stringify(tmpWav)}`, { env, timeout: 60000 });
     await execAsync(`${LAME_BIN} -b 128 -m s --resample 44.1 ${JSON.stringify(tmpWav)} ${JSON.stringify(dstPath)}`, { env, timeout: 60000 });
     return fs.existsSync(dstPath) && fs.statSync(dstPath).size > 1000;
@@ -713,6 +735,26 @@ async function normalizeSongToMatchIntro(srcPath, dstPath) {
 }
 
 async function transcodeToStereo(srcPath, dstPath) {
+  if (FFMPEG_BIN) {
+    try {
+      await execFileAsync(FFMPEG_BIN, [
+        '-y', '-v', 'error',
+        '-i', srcPath,
+        '-af', LOUDNORM_FILTER,
+        '-ac', '2',
+        '-ar', '44100',
+        '-b:a', '128k',
+        '-write_xing', '0',
+        '-map_metadata', '-1',
+        '-f', 'mp3',
+        dstPath,
+      ], { timeout: 30000 });
+      if (fs.existsSync(dstPath) && fs.statSync(dstPath).size > 1000) return true;
+    } catch (e) {
+      log('  ffmpeg transcode failed, falling back to lame:', e.message.slice(0, 200));
+    }
+  }
+
   const tmpWav = srcPath + '.wav';
   const tmpStereo = srcPath + '.st.wav';
   try {
@@ -860,8 +902,10 @@ async function buildOneSong(song, idx, total, scene, stamp, introsDir, playlist,
   const songOk = await normalizeSongToMatchIntro(songPath, songNormalized);
   if (!songOk) throw new Error('song normalize failed');
 
-  const introBuf = fs.readFileSync(introFile);
-  const songBuf = fs.readFileSync(songNormalized);
+  // Strip any residual ID3v2 headers / ID3v1 trailers so concatenated MP3
+  // frames transition cleanly without mid-stream metadata garbage.
+  const introBuf = stripMp3Tags(fs.readFileSync(introFile));
+  const songBuf = stripMp3Tags(fs.readFileSync(songNormalized));
   fs.writeFileSync(stitchedFile, Buffer.concat([introBuf, songBuf]));
   try { fs.unlinkSync(songNormalized); } catch {}
   const sizeKb = Math.round(fs.statSync(stitchedFile).size / 1024);
