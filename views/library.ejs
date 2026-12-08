@@ -196,6 +196,63 @@
     .select-btn:hover, .select-btn.selected { color: var(--accent); border-color: var(--accent); }
     .select-btn:disabled { opacity: 0.6; cursor: wait; }
 
+    .pool-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 14px;
+      padding: 10px 14px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 12px;
+    }
+    .pool-tab {
+      background: transparent;
+      color: var(--text-dim);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px 12px;
+      font-size: 12px;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .pool-tab.active {
+      color: var(--accent);
+      border-color: var(--accent);
+      background: rgba(34,197,94,0.1);
+    }
+    .pool-switch-btn {
+      margin-left: auto;
+      background: rgba(34,197,94,0.12);
+      color: var(--accent);
+      border: 1px solid var(--accent);
+      border-radius: 6px;
+      padding: 4px 12px;
+      font-size: 12px;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .pool-switch-btn:hover { background: rgba(34,197,94,0.22); }
+    .pool-pill {
+      background: transparent;
+      color: var(--text-dim);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 3px 7px;
+      font-size: 11px;
+      cursor: pointer;
+      font-family: inherit;
+      white-space: nowrap;
+      margin-left: 4px;
+    }
+    .pool-pill:hover { border-color: var(--text-dim); color: var(--text); }
+    .pool-pill.on-morning { color: #fbbf24; border-color: #fbbf24; background: rgba(251,191,36,0.1); }
+    .pool-pill.on-night   { color: #818cf8; border-color: #818cf8; background: rgba(129,140,248,0.12); }
+    .pool-pill.del-btn    { color: #f87171; border-color: rgba(248,113,113,0.4); }
+    .pool-pill.del-btn:hover { border-color: #f87171; background: rgba(248,113,113,0.12); }
+
     .state {
       padding: 28px 20px;
       text-align: center;
@@ -279,6 +336,13 @@
       <span class="storage-status" id="storage-status">只清理生成文件，不会删除原始曲库。</span>
     </div>
 
+    <div class="pool-bar" id="pool-bar">
+      <button class="pool-tab active" data-filter="all">全部池内歌单</button>
+      <button class="pool-tab" data-filter="night">🌙 晚安池 (<span id="pool-night-count">0</span>)</button>
+      <button class="pool-tab" data-filter="morning">☀️ 早安池 (<span id="pool-morning-count">0</span>)</button>
+      <button class="pool-switch-btn" id="pool-switch">⏭ 切换池中下一个歌单</button>
+    </div>
+
     <div class="search">
       <input id="search" type="text" placeholder="按歌名/艺人/歌单名筛选…">
     </div>
@@ -314,6 +378,9 @@
     let allSongs = [];
     let allPlaylists = []; // [{key, name, ids, songs, latestAt}]
     let selectedNext = '';
+    let poolCfg = { pools: { morning: [], night: [] } };
+    let activePoolFilter = 'all';
+    let currentTimePool = 'night';
 
     function esc(s) {
       return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({
@@ -389,10 +456,13 @@
         const d = await r.json();
         allSongs = d.songs || [];
         selectedNext = d.current_playlist || '';
+        poolCfg = d.pools || { pools: { morning: [], night: [] } };
+        currentTimePool = d.active_pool || 'night';
         allPlaylists = groupByPlaylist(allSongs);
         renderStorage(d.storage);
+        updatePoolCounts();
         render();
-        meta.textContent = `${d.total} 首 · ${allPlaylists.length} 个歌单`;
+        meta.textContent = `${d.total} 首 · ${allPlaylists.length} 个歌单 · 当前时段: ${currentTimePool === 'night' ? '🌙 晚安池' : '☀️ 早安池'}`;
       } catch (e) {
         contentEl.innerHTML = `<div class="state error">加载失败：${esc(e.message)}</div>`;
         meta.textContent = '—';
@@ -442,8 +512,15 @@
       }
       const filter = (search.value || '').trim().toLowerCase();
 
-      // Apply filter
-      const visiblePlaylists = allPlaylists.map(b => {
+      const morningSet = new Set((poolCfg.pools && poolCfg.pools.morning) || []);
+      const nightSet = new Set((poolCfg.pools && poolCfg.pools.night) || []);
+
+      // Apply pool filter + search filter (strict pool-only: every playlist is in morning/night)
+      const visiblePlaylists = allPlaylists.filter(b => {
+        if (activePoolFilter === 'night') return nightSet.has(b.key);
+        if (activePoolFilter === 'morning') return morningSet.has(b.key);
+        return nightSet.has(b.key) || morningSet.has(b.key);
+      }).map(b => {
         const songs = filter
           ? b.songs.filter(s =>
               (s.title || '').toLowerCase().includes(filter) ||
@@ -454,17 +531,24 @@
       }).filter(Boolean);
 
       if (!visiblePlaylists.length) {
-        contentEl.innerHTML = `<div class="state">没有匹配「${esc(filter)}」的歌曲。</div>`;
+        contentEl.innerHTML = filter
+          ? `<div class="state">没有匹配「${esc(filter)}」的歌曲。</div>`
+          : `<div class="state">该池子里还没有歌单。</div>`;
         return;
       }
 
       contentEl.innerHTML = visiblePlaylists.map(b => {
+        const inNight = nightSet.has(b.key);
+        const inMorning = morningSet.has(b.key);
         const head = `
           <div class="group-head" role="button" tabindex="0" aria-expanded="false">
             <div class="toggle">▶</div>
             <div class="name ${b.untagged ? 'untagged' : ''}">${esc(b.name)}</div>
             <div class="count">${b.songs.length} 首</div>
             <div class="meta">${esc(fmtRange(b.earliestAt, b.latestAt))}</div>
+            <button class="pool-pill ${inNight ? 'on-night' : ''}" data-pool="night" data-key="${esc(b.key)}" title="加入/移出晚安池">🌙 晚安池</button>
+            <button class="pool-pill ${inMorning ? 'on-morning' : ''}" data-pool="morning" data-key="${esc(b.key)}" title="加入/移出早安池">☀️ 早安池</button>
+            <button class="pool-pill del-btn" data-delete-key="${esc(b.key)}" title="从池子和磁盘永久删除此歌单">🗑 删除</button>
             <button class="select-btn" data-name="${esc(b.key)}">设为当前歌单</button>
           </div>
         `;
@@ -533,6 +617,56 @@
         });
       });
 
+      contentEl.querySelectorAll('.pool-pill[data-pool]').forEach(btn => {
+        btn.addEventListener('click', async ev => {
+          ev.stopPropagation();
+          const pool = btn.dataset.pool;
+          const key = btn.dataset.key;
+          const curOn = btn.classList.contains(`on-${pool}`);
+          btn.disabled = true;
+          try {
+            const r = await fetch('/api/pools/toggle', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ key, pool, enabled: !curOn }),
+            });
+            const d = await r.json();
+            if (!r.ok || !d.ok) throw new Error(d.error || `HTTP ${r.status}`);
+            poolCfg = { pools: d.pools };
+            updatePoolCounts();
+            render();
+            const label = pool === 'night' ? '🌙 晚安池' : '☀️ 早安池';
+            storageStatus.textContent = `已将「${key}」${!curOn ? '加入' : '移出'}${label}。`;
+          } catch (e) {
+            storageStatus.textContent = `更新池子失败：${e.message}`;
+            btn.disabled = false;
+          }
+        });
+      });
+
+      contentEl.querySelectorAll('.pool-pill[data-delete-key]').forEach(btn => {
+        btn.addEventListener('click', async ev => {
+          ev.stopPropagation();
+          const key = btn.dataset.deleteKey;
+          if (!confirm(`确定永久删除歌单「${key}」及其本地 MP3 文件吗？`)) return;
+          btn.disabled = true;
+          try {
+            const r = await fetch('/api/library/playlist', {
+              method: 'DELETE',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ key }),
+            });
+            const d = await r.json();
+            if (!r.ok || !d.ok) throw new Error(d.error || `HTTP ${r.status}`);
+            storageStatus.textContent = `已删除歌单「${key}」（清理 ${d.deleted_files} 个文件，释放 ${fmtBytes(d.freed_bytes)}）${d.switched_to ? `，已自动切至「${d.switched_to}」` : ''}。`;
+            await load();
+          } catch (e) {
+            storageStatus.textContent = `删除失败：${e.message}`;
+            btn.disabled = false;
+          }
+        });
+      });
+
       contentEl.querySelectorAll('.select-btn').forEach(btn => {
         if (btn.dataset.name === selectedNext) {
           btn.classList.add('selected');
@@ -566,6 +700,44 @@
       audio.removeAttribute('src');
       audio.load();
       preview.classList.remove('show');
+    });
+
+    function updatePoolCounts() {
+      const m = (poolCfg.pools && poolCfg.pools.morning) || [];
+      const n = (poolCfg.pools && poolCfg.pools.night) || [];
+      document.getElementById('pool-morning-count').textContent = m.length;
+      document.getElementById('pool-night-count').textContent = n.length;
+    }
+
+    document.querySelectorAll('.pool-tab').forEach(tab => {
+      tab.addEventListener('click', () => {
+        document.querySelectorAll('.pool-tab').forEach(t => t.classList.remove('active'));
+        tab.classList.add('active');
+        activePoolFilter = tab.dataset.filter;
+        render();
+      });
+    });
+
+    document.getElementById('pool-switch').addEventListener('click', async () => {
+      const btn = document.getElementById('pool-switch');
+      btn.disabled = true;
+      try {
+        const pool = (activePoolFilter === 'morning' || activePoolFilter === 'night') ? activePoolFilter : null;
+        const r = await fetch('/api/pools/switch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pool }),
+        });
+        const d = await r.json();
+        if (!r.ok || !d.ok) throw new Error(d.error || `HTTP ${r.status}`);
+        selectedNext = d.key;
+        render();
+        storageStatus.textContent = `已切至 ${d.pool === 'night' ? '🌙 晚安池' : '☀️ 早安池'} 第 ${d.index + 1}/${d.count} 个歌单：「${d.name}」（${d.total} 首）。`;
+      } catch (e) {
+        storageStatus.textContent = `切换歌单失败：${e.message}`;
+      } finally {
+        btn.disabled = false;
+      }
     });
 
     refresh.addEventListener('click', load);

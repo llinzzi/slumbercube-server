@@ -36,6 +36,11 @@ const {
   detectLameBin,
   stripMp3Tags,
 } = require('./lib/http_range');
+const {
+  addFetchedPlaylistToPool,
+  loadPools,
+  normalizePoolName,
+} = require('./lib/playlist_pool');
 
 function execFileAsync(bin, args, opts = {}) {
   return new Promise((resolve, reject) => {
@@ -156,14 +161,14 @@ const INTRO_PROMPTS_DEFAULTS = {
   // When the LLM is reachable, this replaces the fixed scene.keywords[] with
   // context-aware fresh terms (avoiding recent repeats).
   keyword_generator: {
-    system_template: '你是网易云电台的搜索词策划。根据用户给定的场景描述、最近用过的搜索词和已选过的歌单 ID，生成 3-5 个**新**搜索词，避免重复。',
-    user_template: '场景：\${sceneHint}\n日期：\${todayDate} \${weekday}\n天气：今天 \${weatherToday}，明天 \${weatherTomorrow}\n\n最近 \${historyCount} 次本场景的搜索历史（避免重复这些关键词 + 已选过的歌单）：\n\${history}\n\n要求：\n1. 输出 3-5 个**新**搜索词（中文为主，可以 1-2 个英文补充）\n2. 围绕场景「\${sceneHint}」，贴近当代生活/情绪\n3. 避免与历史关键词重复\n4. 输出格式：严格 JSON 数组，例 ["词1","词2","词3"]，不要任何解释、不要 markdown 代码块',
+    system_template: '你是网易云电台的搜索词策划。根据场景描述和历史搜索词，生成 3-5 个贴合目标曲风的新搜索词。严格遵守正例偏好与禁止类型，绝对不要跑偏到白噪音、雨声、ASMR 或睡前故事。',
+    user_template: '场景：${sceneHint}\n日期：${todayDate} ${weekday}\n天气：今天 ${weatherToday}，明天 ${weatherTomorrow}\n\n曲风硬性规则：\n- 若为晚安/睡眠场景：只限【纯音乐、舒缓轻音乐、钢琴曲、大提琴/器乐、安静治愈旋律、柔和轻爵士纯音】；严禁出现：ASMR、雨声、雷雨、白噪音、自然环境音、睡前故事、情感电台、读文独白、伤感emo、说唱摇滚。\n- 若为早安/清晨场景：只限【充满活力、轻快、可爱、阳光、元气满满的歌曲或轻快晨间旋律】；严禁出现：ASMR、白噪音、伤感emo、压抑慢歌、读文故事、鬼畜闹铃。\n\n最近 ${historyCount} 次本场景的搜索历史（适当轮换，但不要为了不重复而跑偏曲风）：\n${history}\n\n要求：\n1. 输出 3-5 个搜索词（中文为主，可附 1 个英文）\n2. 严格符合上述曲风硬性规则\n3. 输出格式：严格 JSON 数组，例 ["词1","词2","词3"]，不要任何解释、不要 markdown 代码块',
   },
   // Used by scripts/scene_playlist_search.js — post-NCM-search playlist selector.
   // When the LLM picks one, scene_fetch.js prefers that over score-sort[0].
   playlist_selector: {
-    system_template: '你是电台 DJ。从候选歌单里选一个最契合场景描述的。如果有「最近用过的歌单」列表，必须排除它们。',
-    user_template: '场景：\${sceneHint}\n日期：\${todayDate} \${weekday}\n\n候选歌单（共 \${candidateCount} 个，按播放量粗排）：\n\${candidates}\n\n最近 \${historyCount} 次本场景已选过的歌单 ID（**禁止重复**）：\n\${recentPlaylistIds}\n\n要求：\n1. 输出**仅一个**候选的 playlist_id\n2. 如果候选都不合适（场景完全对不上），输出 "SKIP"\n3. 优先选：歌单名契合场景 > 曲目数适中（30-150 首最理想，太多容易走样）> 播放量参考\n4. 输出格式：严格 JSON，例 {"playlist_id":"12345"} 或 {"playlist_id":"SKIP"}，不要任何解释、不要 markdown 代码块',
+    system_template: '你是电台 DJ。从候选歌单里选一个最契合场景曲风要求的歌单。严格排除 ASMR、雨声、白噪音、睡前故事、情感读文和伤感 emo。',
+    user_template: '场景：${sceneHint}\n日期：${todayDate} ${weekday}\n\n候选歌单（共 ${candidateCount} 个，按播放量粗排）：\n${candidates}\n\n最近 ${historyCount} 次本场景已选过的歌单 ID（**禁止重复**）：\n${recentPlaylistIds}\n\n曲风硬性规则：\n- 晚安/睡眠场景：必须选【纯音乐、舒缓轻音乐、钢琴曲、器乐、安静助眠旋律】；遇到 ASMR、雨声、雷雨、白噪音、虫鸣、炉火、睡前故事、读文电台、emo伤感 一律排除。\n- 早安/清晨场景：必须选【充满活力、轻快、可爱、阳光、元气】的歌单；遇到 ASMR、白噪音、伤感emo、鬼畜闹铃、纯读文 一律排除。\n\n要求：\n1. 输出**仅一个**候选的 playlist_id\n2. 如果所有候选都不符合曲风硬性规则，输出 "SKIP"\n3. 优先选：曲风纯净契合 > 曲目数适中（20-150 首）> 播放量参考\n4. 输出格式：严格 JSON，例 {"playlist_id":"12345"} 或 {"playlist_id":"SKIP"}，不要任何解释、不要 markdown 代码块',
   },
   // scene_hints now holds per-scene editor config:
   //   label    — short Chinese tag fed into the LLM prompt as ${sceneHint}
@@ -1097,14 +1102,43 @@ async function main() {
   fs.writeFileSync(finalPlaylistJson, JSON.stringify(playlistData, null, 2));
   log(`wrote playlist.json: ${playlist.length}/${songs.length} ok, ${failed} failed`);
 
-  // Atomic swap: current.json (which is a symlink or a real file) →
-  // the new playlist.json. Unlink first to handle both cases.
-  for (const name of ['current.json']) {
-    const p = path.join(PLAYLIST_ROOT, name);
-    try { fs.unlinkSync(p); } catch {}
+  // Register newly fetched playlist directly into the target pool (morning/night)
+  const targetPoolHint = process.env.DJ_TARGET_POOL || result.target_pool || scene;
+  const poolRes = addFetchedPlaylistToPool(targetPoolHint, playlistName);
+  log(`pool update: scene=${scene} target=${targetPoolHint} → pool=${poolRes.pool} (${poolRes.added ? 'added' : 'already in pool'})`);
+
+  // Pool-first mode ("抓取用于更新池子"): if the user already has playlists in
+  // this scene's pool AND the currently active playlist is already one of them,
+  // keep the active pool playlist undisturbed and only grow the pool. Otherwise
+  // (empty pool, different scene, or missing current.json), activate this build.
+  let shouldSwapCurrent = true;
+  try {
+    const poolCfg = loadPools();
+    const targetPool = poolRes.pool || normalizePoolName(targetPoolHint);
+    const poolEntries = (poolCfg.pools && poolCfg.pools[targetPool]) || [];
+    const currentPath = path.join(PLAYLIST_ROOT, 'current.json');
+    if (poolCfg.fetch_updates_pool !== false && poolEntries.length > 1 && fs.existsSync(currentPath)) {
+      const cur = JSON.parse(fs.readFileSync(currentPath, 'utf8'));
+      const curKey = cur && (cur.library_key || cur.playlist_name || cur.name);
+      if (curKey && curKey !== playlistName && poolEntries.includes(curKey)) {
+        shouldSwapCurrent = false;
+        log(`pool-first: keeping active "${curKey}" in pool "${targetPool}" (new "${playlistName}" added to pool)`);
+      }
+    }
+  } catch (e) {
+    log('pool-first check error (will swap current.json):', e.message);
   }
-  fs.symlinkSync(finalPlaylistJson, path.join(PLAYLIST_ROOT, 'current.json'));
-  log(`symlinked current.json → ${stamp}/playlist.json`);
+
+  if (shouldSwapCurrent) {
+    // Atomic swap: current.json (which is a symlink or a real file) →
+    // the new playlist.json. Unlink first to handle both cases.
+    for (const name of ['current.json']) {
+      const p = path.join(PLAYLIST_ROOT, name);
+      try { fs.unlinkSync(p); } catch {}
+    }
+    fs.symlinkSync(finalPlaylistJson, path.join(PLAYLIST_ROOT, 'current.json'));
+    log(`symlinked current.json → ${stamp}/playlist.json`);
+  }
 
   // Update state to reflect playlist build
   state.playlist_built_at = new Date().toISOString();

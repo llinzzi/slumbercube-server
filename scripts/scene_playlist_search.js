@@ -142,7 +142,7 @@ async function generateKeywordsWithLLM({ sceneName, weatherToday, weatherTomorro
     .replace(/\$\{history\}/g, historyStr)
     .replace(/\$\{historyCount\}/g, String(history.length));
   console.log(`[${sceneName}] llm-keywords: requesting...`);
-  const text = await llmHelper.anthropicChat(cfg.system_template, user, { stage: 'keywords', max_tokens: 2048, temperature: 0.8 });
+  const text = await llmHelper.anthropicChat(cfg.system_template, user, { stage: 'keywords', max_tokens: 2048, temperature: 0.4 });
   if (!text) return null;
   // Try to parse JSON array
   const cleaned = text.replace(/```json?\s*/g, '').replace(/```\s*/g, '').trim();
@@ -364,10 +364,15 @@ async function searchScene(sceneName, opts = {}) {
     }
   }
 
+  // Deterministic hard filter: never allow ASMR, rain/thunder/white-noise,
+  // bedtime stories, emotion radio/readings, or sad emo playlists into candidates.
+  const BAD_PLAYLIST_RE = /asmr|雨声|雷雨|打雷|白噪音|自然声|自然音|虫鸣|炉火|海浪声|水声|睡前故事|有声书|有声小说|读文|情感电台|情感fm|独白|emo|伤感|心碎|丧歌|鬼畜|闹铃|喊麦|社会摇/i;
+
   // When every generated query explicitly asks for piano, unrelated
   // instruments returned by broad search must not win on popularity alone.
   const pianoOnly = keywords.every(kw => /钢琴|piano/i.test(kw));
   const candidates = Array.from(seen.values())
+    .filter(c => !BAD_PLAYLIST_RE.test(c.name || ''))
     .filter(c => !pianoOnly || /钢琴|piano/i.test(c.name))
     .map((c) => ({ ...c, score: score(c) }))
     .sort((a, b) => b.score - a.score)

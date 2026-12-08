@@ -39,10 +39,17 @@ const { loadOne } = require('./lib/scenes_index');
 const { searchScene, loadAllUsedPlaylistIds, selectPlaylistWithLLM, loadSceneHistory } = require('./scene_playlist_search');
 const { adopt, isCrossSceneDuplicate } = require('./scene_playlist_adopt');
 const audit = require('./lib/scene_audit');
+const {
+  addFetchedPlaylistToPool,
+  normalizePoolName,
+  getActivePoolNameForTime,
+} = require('./lib/playlist_pool');
 
 const DJ_SCENE = process.env.DJ_SCENE || null;
+const DJ_TARGET_POOL = process.env.DJ_TARGET_POOL || null;
 const DJ_PROGRESS_FILE = process.env.DJ_PROGRESS_FILE || null;
 const DJ_CANCEL_FILE = process.env.DJ_CANCEL_FILE || null;
+const BAD_TRACK_RE = /asmr|雨声|雷雨|打雷|白噪音|rain\s*sound|thunderstorm|heavy\s*rain|waterfall|cricket|ear\s*pick|puppy\s*licks|睡前故事|炉火/i;
 
 function log(...args) {
   const line = `[scene-fetch ${new Date().toISOString()}] ${args.join(' ')}`;
@@ -299,6 +306,9 @@ async function main() {
   // setter is process-global (it's a module-level variable in
   // netease_dl.js), so all concurrent downloads in this loop inherit
   // the same context.
+  const targetPool = normalizePoolName(DJ_TARGET_POOL || sceneName) || getActivePoolNameForTime();
+  let registeredInPool = false;
+
   setCurrentPlaylist({ id: adopted.playlist_id, name: adopted.name });
   for (let i = 0; i < totalToScan; i++) {
     if (checkCancelled()) {
@@ -310,12 +320,23 @@ async function main() {
       break;
     }
     const song = adopted.songs[i];
+    if (BAD_TRACK_RE.test(`${song.name} - ${song.artist}`)) {
+      log(`  [${i + 1}/${totalToScan}] SKIP (filtered ASMR/rain/story): ${song.name} - ${song.artist}`);
+      continue;
+    }
     reportProgress({ progress: { total: totalToScan, current: i + 1, current_song: `${song.name} - ${song.artist}` } });
     log(`  [${i + 1}/${totalToScan}] ${song.name} - ${song.artist}`);
 
     const fp = await neteaseSearchAndDownload(song.name, song.artist, { logger: log });
     if (fp) {
       downloaded.push({ id: song.id, name: song.name, artist: song.artist, path: fp });
+      // Register into the target pool immediately on the first downloaded song
+      // so there is NEVER a non-pool orphan playlist even if cancelled mid-run.
+      if (!registeredInPool) {
+        const pr = addFetchedPlaylistToPool(targetPool, adopted.name);
+        log(`  → registered "${adopted.name}" directly into pool="${pr.pool}"`);
+        registeredInPool = true;
+      }
       reportProgress({ progress: { succeeded: downloaded.length } });
     } else {
       failed.push({ id: song.id, name: song.name, artist: song.artist });
@@ -353,6 +374,7 @@ async function main() {
     state: 'done',
     result: {
       scene: sceneName,
+      target_pool: targetPool,
       playlist_id: adopted.playlist_id,
       playlist_name: adopted.name,
       downloaded: downloaded.length,

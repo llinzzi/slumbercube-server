@@ -682,16 +682,16 @@
       btn.addEventListener('click', () => triggerScene(btn.dataset.scene));
     });
 
-    async function triggerScene(sceneName) {
-      const batch = SCENE_TO_BATCH[sceneName] || 'manual';
-      // 主面板场景按钮不绑 persona — 川川场景只需要歌单 + 单 persona
-      //（generate_playlist 收到 persona="" 会随机抽）。
+    async function triggerScene(sceneName, targetPool = null) {
+      const pool = targetPool || (['night', 'evening', 'sleep', 'focus'].includes(sceneName) ? 'night' : 'morning');
+      const batch = SCENE_TO_BATCH[sceneName] || (pool === 'night' ? 'evening' : 'morning');
       try {
         const res = await api('/api/dj/trigger', {
           method: 'POST',
-          body: JSON.stringify({ batch, persona: null, scene: sceneName }),
+          body: JSON.stringify({ batch, persona: null, scene: sceneName, pool }),
         });
-        toast(`已触发: ${SCENE_LABELS[sceneName] || sceneName} · 搜歌单中...`);
+        const poolLabel = (res.pool || pool) === 'night' ? '🌙 晚安池' : '☀️ 早安池';
+        toast(`已触发: ${SCENE_LABELS[sceneName] || sceneName} → 直接入 ${poolLabel}`);
         refresh();
       } catch (e) {
         toast(`触发失败: ${e.message}`, true);
@@ -1283,10 +1283,14 @@
           : '';
         const nextRun = it.next_run_beijing ? '  ' + it.next_run_beijing : '';
         const disabled = it.enabled === false;
+        const targetPool = it.pool || (['night','evening','sleep','focus'].includes(it.scene || it.id) ? 'night' : 'morning');
         return '<div class="scene-row' + (disabled ? ' disabled' : '') + '" data-idx="' + idx + '">'
           + '<div class="col-scene"><div class="scene-icon">' + icon + '</div><div class="scene-name">' + escapeHtml(it.id) + '</div></div>'
           + '<div class="col-label"><input type="text" data-k="label" value="' + escapeHtml(it.label||'') + '" placeholder="LLM标签" />'
-          + '<div class="label-preview">\u573a\u666f\uff1a<span class="label-hint">' + escapeHtml(it.label||'(\u586b\u5199\u6807\u7b7e)') + '</span></div></div>'
+          + '<div class="label-preview">\u76ee\u6807\u6c60\uff1a<select data-k="pool" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;font-size:11px;padding:1px 4px;">'
+          + '<option value="night"' + (targetPool === 'night' ? ' selected' : '') + '>\ud83c\udf19 \u665a\u5b89\u6c60</option>'
+          + '<option value="morning"' + (targetPool === 'morning' ? ' selected' : '') + '>\u2600\ufe0f \u65e9\u5b89\u6c60</option>'
+          + '</select></div></div>'
           + '<div class="col-keywords"><div class="kw-tags" data-idx="' + idx + '">'
           + (it.keywords||[]).map(function(kw) { return '<span class="kw-tag" data-kw="' + escapeHtml(kw) + '">' + escapeHtml(kw) + '<span class="kw-del" data-action="del-kw" data-kw="' + escapeHtml(kw) + '">\u2715</span></span>'; }).join('')
           + '<input type="text" class="kw-add" data-action="add-kw" placeholder="+\u6dfb\u52a0\u5173\u952e\u8bcd" />'
@@ -1342,8 +1346,9 @@
                 break;
               case 'label':
                 it.label = el.value;
-                var preview = row.querySelector('.label-preview .label-hint');
-                if (preview) preview.textContent = el.value || '(\u586b\u5199\u6807\u7b7e)';
+                break;
+              case 'pool':
+                it.pool = el.value === 'morning' ? 'morning' : 'night';
                 break;
               case 'volume':
                 var v = parseInt(el.value, 10);
@@ -1379,9 +1384,10 @@
         row.querySelector('[data-action="run"]').addEventListener('click', function() {
           // Set volume for this scene before triggering
           var vol = it.volume || 4;
+          var targetPool = it.pool || (['night','evening','sleep','focus'].includes(it.scene || it.id) ? 'night' : 'morning');
           fetch('/api/volume', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ volume: vol }) })
             .catch(function() {});
-          triggerScene(it.scene || it.id);
+          triggerScene(it.scene || it.id, targetPool);
         });
         row.querySelector('[data-action="del"]').addEventListener('click', function() {
           var it = sceneItems[idx];
@@ -1413,9 +1419,11 @@
             : (Array.isArray(dflt[si.id]?.keywords) ? dflt[si.id].keywords
               : (si.scene && Array.isArray(dflt[si.scene]?.keywords)) ? dflt[si.scene].keywords
               : []);
+          const defaultPool = ['night','evening','sleep','focus'].includes(si.scene || si.id) ? 'night' : 'morning';
           return {
             ...si,
             label, keywords,
+            pool: si.pool || (typeof hint === 'object' && hint && hint.pool) || defaultPool,
             volume: (typeof hint === 'object' && hint != null) ? (hint.volume || 4) : 4,
             next_run_beijing: si.next_run_beijing || null,
           };
@@ -1425,10 +1433,12 @@
         for (const [k, v] of Object.entries(hints)) {
           if (usedIds.has(k)) continue;
           const d = dflt[k] || {};
+          const defaultPool = ['night','evening','sleep','focus'].includes(k) ? 'night' : 'morning';
           merged.push({
             id: k,
             label: (typeof v === 'string') ? v : (v.label || d.label || k),
             keywords: Array.isArray(v.keywords) ? v.keywords : (Array.isArray(d.keywords) ? d.keywords : []),
+            pool: (typeof v === 'object' && v && v.pool) || defaultPool,
             volume: (typeof v === 'object' && v != null) ? (v.volume || 4) : 4,
             hour: null, minute: null, enabled: false,
             batch: ['morning','evening'].includes(k) ? k : 'manual',
@@ -1459,6 +1469,7 @@
           minute: it.minute,
           batch: it.batch || (['morning','evening'].includes(it.id) ? it.id : 'manual'),
           scene: it.scene || it.id,
+          pool: it.pool || (['night','evening','sleep','focus'].includes(it.scene || it.id) ? 'night' : 'morning'),
           enabled: it.enabled !== false,
           volume: (it.volume >= 1 && it.volume <= 100) ? it.volume : 4,
         }));
@@ -1466,7 +1477,8 @@
       // Build scene_hints for intro_prompts
       const scene_hints = {};
       for (const it of sceneItems) {
-        scene_hints[it.id] = { label: it.label, keywords: it.keywords || [], volume: it.volume || 4 };
+        const p = it.pool || (['night','evening','sleep','focus'].includes(it.scene || it.id) ? 'night' : 'morning');
+        scene_hints[it.id] = { label: it.label, keywords: it.keywords || [], volume: it.volume || 4, pool: p };
       }
 
       try {

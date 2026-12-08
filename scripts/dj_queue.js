@@ -84,14 +84,13 @@ function writeState(partial) {
   return next;
 }
 
-function trigger(batch, persona = null, scene = null) {
+function trigger(batch, persona = null, scene = null, pool = null) {
   ensureDir();
-  // Write the trigger file as before, but also pin the persona and
-  // (optional) scene to queue_state.json so the worker (which spawns
-  // generate_playlist.js / scene_fetch.js) can forward them as env.
-  // Both fields are cleared once the worker consumes the trigger.
+  // Write the trigger file as before, but also pin the persona, scene, and
+  // target pool to queue_state.json so the worker forwards them as env.
+  // All fields are cleared once the worker consumes the trigger.
   fs.writeFileSync(TRIGGERS[batch], new Date().toISOString());
-  writeState({ pending_persona: persona, pending_scene: scene });
+  writeState({ pending_persona: persona, pending_scene: scene, pending_pool: pool });
 }
 
 function consumeTrigger(batch) {

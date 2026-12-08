@@ -26,6 +26,16 @@ const {
   detectFfmpegBin,
   detectLameBin,
 } = require('./scripts/lib/http_range');
+const {
+  normalizePoolName,
+  getActivePoolNameForTime,
+  loadPools,
+  setPoolMembership,
+  movePlaylistToPool,
+  removePlaylistFromAllPools,
+  resolvePoolCandidates,
+  pickNextCandidate,
+} = require('./scripts/lib/playlist_pool');
 const FFMPEG_BIN = detectFfmpegBin();
 const LAME_BIN_PATH = detectLameBin(__dirname);
 // Device readings storage (temperature + humidity per device per timestamp)
@@ -1730,17 +1740,108 @@ app.get('/api/esp/:deviceId', async (req, res) => {
     url,
     volume: currentVolume,
     weather: respWeather,
-      alarm: (() => {
-        const a = (loadSettings() || {}).alarm;
-        if (!a) return { enabled: false, time: '', weekend_saturday: false, weekend_sunday: false };
-        return {
-          enabled:          a.enabled !== false,
-          time:             typeof a.time === 'string' ? a.time : '',
-          weekend_saturday: a.weekend_saturday === true,
-          weekend_sunday:   a.weekend_sunday === true,
-        };
-      })(),  });
+    alarm: buildEspAlarmPayload(),
+  });
 });
+
+function buildEspAlarmPayload() {
+  const a = (loadSettings() || {}).alarm;
+  if (!a) return { enabled: false, time: '', weekend_saturday: false, weekend_sunday: false };
+  return {
+    enabled:          a.enabled !== false,
+    time:             typeof a.time === 'string' ? a.time : '',
+    weekend_saturday: a.weekend_saturday === true,
+    weekend_sunday:   a.weekend_sunday === true,
+  };
+}
+
+function buildEspWeatherPayload(pl) {
+  const w = _weatherCache;
+  const today = (w && w.today) || (w && w.daily && w.daily[0]) || {};
+  if (w && w.now && today) {
+    return {
+      temp:      w.now.temp,
+      text:      w.now.text,
+      humidity:  w.now.humidity,
+      tempMax:   today.tempMax,
+      tempMin:   today.tempMin,
+      textDay:   today.textDay,
+      textNight: today.textNight,
+    };
+  }
+  return {
+    temp: (pl && pl.weather_temp) || '--',
+    text: (pl && pl.weather) || '',
+    humidity: (pl && pl.weather_humidity) || '--',
+    tempMax: (pl && pl.weather_temp_max) || '--',
+    tempMin: (pl && pl.weather_temp_min) || '--',
+    textDay: (pl && pl.weather_text_day) || '',
+    textNight: (pl && pl.weather_text_night) || '',
+  };
+}
+
+// ---------------------------------------------------------------
+// /api/esp/:deviceId/next-playlist — switch to next playlist in pool
+// ---------------------------------------------------------------
+// Triggered by ESP32 right short press while playing. Advances through
+// the active time-of-day pool (morning/night) or non-excluded library
+// fallback, activates the new playlist, and immediately returns track #0
+// in the exact /api/esp/:deviceId JSON shape.
+async function handleEspNextPlaylist(req, res) {
+  const deviceId = req.params.deviceId || 'default';
+  const sensorInfo = recordEspSensors(req);
+  if (sensorInfo) console.log(`[esp/${deviceId}/next-playlist] sensor: ${JSON.stringify(sensorInfo)}`);
+  const proto = req.headers['x-forwarded-proto'] || req.protocol;
+  const host = req.headers['x-forwarded-host'] || req.headers.host;
+  const base = `${proto}://${host}`;
+
+  try {
+    const requestedPool = (req.query && req.query.pool) || (req.body && req.body.pool) || null;
+    const switched = switchToNextPoolPlaylist(requestedPool, { shuffle: true });
+    if (!switched) {
+      return res.status(404).json({ ok: false, error: '没有可切换的本地歌单' });
+    }
+    const pl = loadCurrentPlaylist();
+    if (!pl || !pl.songs || !pl.songs.length) {
+      return res.status(404).json({ ok: false, error: '切换后的歌单为空' });
+    }
+
+    const dc = {
+      cursor: 0,
+      stamp: _nextPlaylistStamp,
+      lastSeen: Date.now(),
+      _lastAdvance: Date.now(),
+      _firstServed: true,
+      _songStartedAt: Date.now(),
+      _songDurationEst: 180,
+    };
+    _deviceCursors.set(deviceId, dc);
+
+    const song = pl.songs[0];
+    const url = `${base}${song.stitched_url}`;
+    console.log(`[esp/${deviceId}/next-playlist] pool=${switched.pool} (${switched.index + 1}/${switched.count}) -> "${switched.name}" | song="${song.name}"`);
+
+    playedHistory.push(song.name);
+    if (playedHistory.length > MAX_HISTORY) playedHistory.shift();
+
+    res.json({
+      song: song.name,
+      name: pl.playlist_name || pl.name || switched.name,
+      url,
+      volume: currentVolume,
+      weather: buildEspWeatherPayload(pl),
+      alarm: buildEspAlarmPayload(),
+      pool: switched.pool,
+      playlist_index: switched.index,
+      playlist_count: switched.count,
+    });
+  } catch (e) {
+    console.error(`[esp/${deviceId}/next-playlist] error:`, e.message);
+    res.status(500).json({ ok: false, error: e.message });
+  }
+}
+app.get('/api/esp/:deviceId/next-playlist', handleEspNextPlaylist);
+app.post('/api/esp/:deviceId/next-playlist', express.json(), handleEspNextPlaylist);
 
 // ---------------------------------------------------------------
 // /api/devices — list all known ESP devices with playback status
@@ -2305,25 +2406,26 @@ app.get('/api/dj/status', (req, res) => {
 });
 
 app.post('/api/dj/trigger', express.json(), (req, res) => {
-  const { batch, persona, scene, volume } = req.body || {};
+  const { batch, persona, scene, volume, pool } = req.body || {};
   if (!['morning', 'evening', 'manual'].includes(batch)) {
     return res.status(400).json({ ok: false, error: 'batch must be morning|evening|manual' });
   }
-  // scene is optional. When present, worker dispatches to scene_fetch.js
-  // (NCM playlist search + adopt + download) instead of the AI path.
-  // Validated against config/scenes/<scene>.json so a typo'd name
-  // doesn't silently fall through to AI. 故意放在 config/scenes 而不是
-  // hardcode 4 个：以后加新场景不用改 server。
-  let sceneName = null;
-  if (scene) {
-    const scenePath = path.join(__dirname, 'config', 'scenes', `${scene}.json`);
-    if (!fs.existsSync(scenePath)) {
+  const targetPool = normalizePoolName(pool || scene || batch) || getActivePoolNameForTime();
+  // Strict pool-only mode: every DJ trigger runs scene_fetch and inserts
+  // directly into targetPool ('morning' | 'night'). If no scene was supplied
+  // (e.g. legacy button or newly added schedule row), default to targetPool.
+  let sceneName = scene || targetPool;
+  const scenePath = path.join(__dirname, 'config', 'scenes', `${sceneName}.json`);
+  if (!fs.existsSync(scenePath)) {
+    const fallbackScene = targetPool;
+    if (fs.existsSync(path.join(__dirname, 'config', 'scenes', `${fallbackScene}.json`))) {
+      sceneName = fallbackScene;
+    } else {
       return res.status(400).json({
         ok: false,
-        error: `scene "${scene}" not found (no config/scenes/${scene}.json)`,
+        error: `scene "${sceneName}" not found (no config/scenes/${sceneName}.json)`,
       });
     }
-    sceneName = scene;
   }
   // persona is optional. When null/missing, generate_playlist.js picks
   // a persona at random. When set, it must match a known id in
@@ -2363,9 +2465,38 @@ app.post('/api/dj/trigger', express.json(), (req, res) => {
       volApplied = v;
     }
   }
-  DJ_QUEUE.trigger(batch, personaId, sceneName);
-  console.log(`[dj] Manual trigger: ${batch}${personaId ? ` persona=${personaId}` : ' (random)'}${sceneName ? ` scene=${sceneName}` : ''}${volApplied != null ? ` volume=${volApplied}` : ''}`);
-  res.json({ ok: true, batch, persona: personaId, scene: sceneName, message: `Trigger queued for ${batch}${sceneName ? ` (scene=${sceneName})` : ''}` });
+  // Pool-first transition: when a scheduled/manual scene trigger fires (e.g.
+  // 21:00 night or 07:00 morning) and that target pool already has curated
+  // playlists, switch into the target pool right away if we're currently on a
+  // different pool, while scene_fetch runs in the background to add a fresh
+  // playlist directly into targetPool.
+  let poolSwitched = null;
+  try {
+    const poolCfg = loadPools();
+    const targetList = (poolCfg.pools && poolCfg.pools[targetPool]) || [];
+    const curPl = loadCurrentPlaylist();
+    const curKey = curPl ? (curPl.library_key || curPl.playlist_name || null) : null;
+    if (poolCfg.fetch_updates_pool !== false && targetList.length > 0 && !targetList.includes(curKey)) {
+      poolSwitched = switchToNextPoolPlaylist(targetPool, { shuffle: true });
+      if (poolSwitched) {
+        console.log(`[dj] Pool switch for scene=${sceneName} pool=${targetPool} -> "${poolSwitched.name}" (fetch will update pool in background)`);
+      }
+    }
+  } catch (e) {
+    console.error(`[dj] Pool pre-switch failed: ${e.message}`);
+  }
+
+  DJ_QUEUE.trigger(batch, personaId, sceneName, targetPool);
+  console.log(`[dj] Trigger: ${batch} scene=${sceneName} pool=${targetPool}${personaId ? ` persona=${personaId}` : ''}${volApplied != null ? ` volume=${volApplied}` : ''}`);
+  res.json({
+    ok: true,
+    batch,
+    persona: personaId,
+    scene: sceneName,
+    pool: targetPool,
+    pool_switched: poolSwitched ? poolSwitched.name : null,
+    message: `已触发抓取（直接入${targetPool === 'night' ? '🌙 晚安池' : '☀️ 早安池'}）`,
+  });
 });
 
 app.post('/api/dj/cancel', (req, res) => {
@@ -2664,7 +2795,8 @@ function beijingToUtc(hour, minute) {
 function renderCronLine(item) {
   const { hour: utcHour, minute } = beijingToUtc(item.hour, item.minute);
   const cronTime = `${minute} ${utcHour} * * *`;
-  const payload = JSON.stringify({ batch: item.batch, scene: item.scene, volume: item.volume || 4 });
+  const pool = normalizePoolName(item.pool || item.scene || item.batch) || 'night';
+  const payload = JSON.stringify({ batch: item.batch, scene: item.scene || pool, pool, volume: item.volume || 4 });
   const cronLog = path.join(__dirname, '.radio_playlist', 'cron.log');
   // TZ tag ensures the cron daemon interprets the hour as Beijing,
   // not the host's UTC. cron + process.env.TZ works on Ubuntu cron.
@@ -2767,12 +2899,14 @@ app.post('/api/schedule', express.json({ limit: '16kb' }), (req, res) => {
       // Optional: validate volume (1..100, default 4)
       let volume = parseInt(it.volume, 10);
       if (isNaN(volume) || volume < 1 || volume > 100) volume = 4;
+      const pool = normalizePoolName(it.pool || scene || it.batch) || 'night';
       validated.push({
         id: typeof it.id === 'string' && it.id ? it.id : `item-${Date.now()}-${Math.random().toString(36).slice(2,7)}`,
         label: typeof it.label === 'string' ? it.label : `${it.batch} ${it.scene || ''}`,
         hour, minute,
         batch: it.batch,
-        scene: scene,
+        scene: scene || pool,
+        pool,
         enabled: it.enabled !== false,
         volume,
       });
@@ -3032,9 +3166,12 @@ function readLibraryData() {
     // mental model that drives the DJ Agent workflow.
     songs.sort((a, b) => b.downloaded_at.localeCompare(a.downloaded_at));
 
+    const curPl = loadCurrentPlaylist();
     return {
       songs,
-      current_playlist: loadCurrentPlaylist()?.library_key || null,
+      current_playlist: curPl?.library_key || curPl?.playlist_name || null,
+      pools: loadPools(),
+      active_pool: getActivePoolNameForTime(),
       total: songs.length,
       index_size: (index.entries || []).length,
       storage: {
@@ -3047,8 +3184,107 @@ function readLibraryData() {
     throw e;
   }
 }
+
+// Cached playlist-group view for sub-5ms ESP32 playlist switching
+let _libGroupsCache = { groups: null, songsByKey: null, at: 0 };
+const LIB_GROUPS_TTL_MS = 30 * 1000;
+
+function getLibraryGroups(forceRefresh = false) {
+  if (!forceRefresh && _libGroupsCache.groups && Date.now() - _libGroupsCache.at < LIB_GROUPS_TTL_MS) {
+    return _libGroupsCache;
+  }
+  const lib = readLibraryData();
+  const buckets = new Map();
+  const songsByKey = new Map();
+  for (const s of (lib.songs || [])) {
+    const key = s.playlist_name || '(__untagged__)';
+    if (!buckets.has(key)) {
+      buckets.set(key, {
+        key,
+        name: s.playlist_name || '未分组',
+        untagged: !s.playlist_name,
+        songCount: 0,
+        latestAt: s.downloaded_at || '',
+      });
+      songsByKey.set(key, []);
+    }
+    const b = buckets.get(key);
+    b.songCount++;
+    if (s.downloaded_at && s.downloaded_at > b.latestAt) b.latestAt = s.downloaded_at;
+    songsByKey.get(key).push(s);
+  }
+  const groups = [...buckets.values()].sort((a, b) => {
+    if (a.untagged !== b.untagged) return a.untagged ? 1 : -1;
+    return (b.latestAt || '').localeCompare(a.latestAt || '');
+  });
+  _libGroupsCache = { groups, songsByKey, at: Date.now() };
+  return _libGroupsCache;
+}
+
+function activateLibraryPlaylist(key, opts = {}) {
+  const { songsByKey } = getLibraryGroups(Boolean(opts.forceRefresh));
+  let songs = songsByKey.get(key);
+  if (!songs || !songs.length) {
+    // Retry with fresh scan once in case a new playlist just finished downloading
+    const fresh = getLibraryGroups(true);
+    songs = fresh.songsByKey.get(key);
+  }
+  if (!songs || !songs.length) return null;
+
+  const list = songs.slice();
+  if (opts.shuffle) {
+    for (let i = list.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [list[i], list[j]] = [list[j], list[i]];
+    }
+  }
+
+  const now = new Date().toISOString();
+  const playlistName = list[0].playlist_name || '未分组';
+  const playlist = {
+    generated_at: now,
+    valid_until: '9999-12-31T23:59:59.000Z',
+    library_key: key,
+    playlist_name: playlistName,
+    name: playlistName,
+    songs: list.map(s => ({
+      name: s.title || s.name,
+      artist: s.artist,
+      stitched_url: s.play_url,
+      song_url: s.play_url,
+    })),
+  };
+  atomicWriteFileSync(PLAYLIST_JSON, JSON.stringify(playlist, null, 2));
+  manualNextSong = null;
+  _deviceCursors.clear();
+  loadCurrentPlaylist();
+  return { key, name: playlistName, total: list.length };
+}
+
+function switchToNextPoolPlaylist(poolName = null, opts = {}) {
+  const { groups } = getLibraryGroups();
+  const resolved = resolvePoolCandidates(groups, poolName);
+  if (!resolved.candidates.length) return null;
+  const curPl = loadCurrentPlaylist();
+  const curKey = curPl ? (curPl.library_key || curPl.playlist_name || null) : null;
+  const picked = pickNextCandidate(resolved.candidates, curKey);
+  if (!picked) return null;
+  const activated = activateLibraryPlaylist(picked.item.key, { shuffle: opts.shuffle !== false });
+  if (!activated) return null;
+  return {
+    ...activated,
+    pool: resolved.pool,
+    source: resolved.source,
+    index: picked.index,
+    count: picked.total,
+  };
+}
+
 app.get('/api/library', (req, res) => {
-  try { res.json(readLibraryData()); }
+  try {
+    _libGroupsCache.at = 0; // keep groups cache fresh after explicit library reload
+    res.json(readLibraryData());
+  }
   catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 
@@ -3056,24 +3292,141 @@ app.post('/api/library/activate', express.json(), (req, res) => {
   try {
     const key = req.body?.key;
     if (typeof key !== 'string' || !key) return res.status(400).json({ error: 'missing playlist key' });
-    const songs = readLibraryData().songs.filter(s => (s.playlist_name || '(__untagged__)') === key);
-    if (!songs.length) return res.status(404).json({ error: '歌单没有可播放的本地歌曲' });
-    const now = new Date().toISOString();
-    const playlist = {
-      generated_at: now, valid_until: '9999-12-31T23:59:59.000Z',
-      library_key: key, playlist_name: songs[0].playlist_name || '未分组',
-      songs: songs.map(s => ({ name: s.title || s.name, artist: s.artist,
-        stitched_url: s.play_url, song_url: s.play_url })),
-    };
-    // Replace the current pointer atomically, preserving its previous batch.
-    const temporary = `${PLAYLIST_JSON}.${process.pid}.tmp`;
-    fs.writeFileSync(temporary, JSON.stringify(playlist, null, 2));
-    fs.renameSync(temporary, PLAYLIST_JSON);
-    manualNextSong = null;
-    _deviceCursors.clear();
-    loadCurrentPlaylist();
-    res.json({ ok: true, key, name: playlist.playlist_name, total: songs.length });
+    const activated = activateLibraryPlaylist(key, { shuffle: false, forceRefresh: true });
+    if (!activated) return res.status(404).json({ error: '歌单没有可播放的本地歌曲' });
+    res.json({ ok: true, ...activated });
   } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ---------------------------------------------------------------
+// Playlist Pools API — strict pool-only mode (morning / night)
+// Every playlist belongs to morning and/or night; unwanted playlists
+// are permanently deleted via DELETE /api/library/playlist.
+// ---------------------------------------------------------------
+app.get('/api/pools', (req, res) => {
+  try {
+    const curPl = loadCurrentPlaylist();
+    const { groups } = getLibraryGroups();
+    const activePool = getActivePoolNameForTime();
+    const resolved = resolvePoolCandidates(groups, activePool);
+    res.json({
+      ok: true,
+      ...loadPools(),
+      active_pool: activePool,
+      active_source: resolved.source,
+      active_candidates: resolved.candidates.map(c => ({ key: c.key, name: c.name, songCount: c.songCount })),
+      current_playlist: curPl?.library_key || curPl?.playlist_name || null,
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+app.post('/api/pools/toggle', express.json(), (req, res) => {
+  try {
+    const { key, pool, enabled } = req.body || {};
+    if (typeof key !== 'string' || !key) return res.status(400).json({ ok: false, error: 'missing key' });
+    if (!['morning', 'night'].includes(pool)) {
+      return res.status(400).json({ ok: false, error: 'pool must be morning|night' });
+    }
+    const updated = setPoolMembership(key, pool, Boolean(enabled));
+    console.log(`[pool] ${enabled ? '+' : '-'} "${key}" in ${pool}`);
+    res.json({ ok: true, ...updated });
+  } catch (e) {
+    res.status(400).json({ ok: false, error: e.message });
+  }
+});
+
+app.post('/api/pools/move', express.json(), (req, res) => {
+  try {
+    const { key, pool } = req.body || {};
+    if (typeof key !== 'string' || !key) return res.status(400).json({ ok: false, error: 'missing key' });
+    if (!['morning', 'night'].includes(pool)) {
+      return res.status(400).json({ ok: false, error: 'pool must be morning|night' });
+    }
+    const updated = movePlaylistToPool(key, pool);
+    console.log(`[pool] move "${key}" -> ${pool}`);
+    res.json({ ok: true, ...updated });
+  } catch (e) {
+    res.status(400).json({ ok: false, error: e.message });
+  }
+});
+
+app.post('/api/pools/switch', express.json(), (req, res) => {
+  try {
+    const pool = req.body?.pool || null;
+    const switched = switchToNextPoolPlaylist(pool, { shuffle: true });
+    if (!switched) return res.status(404).json({ ok: false, error: '池子里没有可切换的歌单' });
+    res.json({ ok: true, ...switched });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+// Permanently delete a playlist from pools, library_index.json, and disk (only
+// unlinking MP3s not referenced by any remaining playlist).
+app.delete('/api/library/playlist', express.json(), (req, res) => {
+  try {
+    const key = req.body?.key;
+    if (typeof key !== 'string' || !key) return res.status(400).json({ ok: false, error: 'missing playlist key' });
+
+    const { songsByKey } = getLibraryGroups(true);
+    const targetSongs = songsByKey.get(key) || [];
+
+    // Collect song keys referenced by other playlists so shared MP3s stay intact
+    const otherSongUrls = new Set();
+    for (const [otherKey, list] of songsByKey.entries()) {
+      if (otherKey === key) continue;
+      for (const s of list) otherSongUrls.add(s.play_url);
+    }
+
+    let deletedFiles = 0;
+    let freedBytes = 0;
+    for (const s of targetSongs) {
+      if (otherSongUrls.has(s.play_url)) continue;
+      const stem = decodeURIComponent((s.play_url || '').replace(/^\/audio\/local\/track\//, ''));
+      if (!stem || stem.includes('/') || stem.includes('\\') || stem.includes('..')) continue;
+      const full = path.join(NETEASE_DIR, stem + '.mp3');
+      try {
+        const st = fs.statSync(full);
+        fs.unlinkSync(full);
+        deletedFiles++;
+        freedBytes += st.size;
+      } catch {}
+    }
+
+    // Prune library_index.json
+    const idx = _readIndexSync();
+    if (Array.isArray(idx.entries)) {
+      const nextEntries = idx.entries.filter(e => (e.playlist_name || '(__untagged__)') !== key);
+      atomicWriteFileSync(LIBRARY_INDEX_FILE, JSON.stringify({ ...idx, entries: nextEntries }, null, 2));
+    }
+
+    const updatedPools = removePlaylistFromAllPools(key);
+    _libGroupsCache.at = 0;
+    _lookupCache.at = 0;
+
+    // If the deleted playlist was active, immediately switch to next pool playlist
+    let switchedTo = null;
+    const curPl = loadCurrentPlaylist();
+    const curKey = curPl ? (curPl.library_key || curPl.playlist_name || null) : null;
+    if (curKey === key) {
+      const next = switchToNextPoolPlaylist(null, { shuffle: true });
+      if (next) switchedTo = next.name;
+    }
+
+    console.log(`[library] Deleted playlist "${key}": ${deletedFiles} files (${(freedBytes / 1024 / 1024).toFixed(1)} MB)`);
+    res.json({
+      ok: true,
+      key,
+      deleted_files: deletedFiles,
+      freed_bytes: freedBytes,
+      switched_to: switchedTo,
+      pools: updatedPools.pools,
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
 });
 
 // Delete generated audio only. Original library MP3s and playlist metadata are

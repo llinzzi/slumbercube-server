@@ -113,11 +113,12 @@ function startJob(batch, persona = null) {
  * The fallback path preserves the old behaviour (AI picks from local
  * library) when no fresh NCM playlist is available.
  */
-function startSceneFetchJob(scene, persona = null) {
+function startSceneFetchJob(scene, persona = null, pool = null) {
   const child = spawn(process.execPath, [SCENE_FETCH_SCRIPT], {
     env: {
       ...process.env,
       DJ_SCENE: scene,
+      DJ_TARGET_POOL: pool || '',
       DJ_PERSONA: persona || '',
       DJ_PROGRESS_FILE: STATE_FILE,
       DJ_CANCEL_FILE: CANCEL_FILE,
@@ -129,6 +130,7 @@ function startSceneFetchJob(scene, persona = null) {
     state: 'running',
     batch: 'scene-fetch',
     scene,
+    target_pool: pool || null,
     persona: persona || null,
     started_at: new Date().toISOString(),
     pid: child.pid,
@@ -136,38 +138,26 @@ function startSceneFetchJob(scene, persona = null) {
     result: null,
     pending_persona: null,
     pending_scene: null,
+    pending_pool: null,
   });
 
   child.stdout.on('data', d => process.stdout.write(d));
   child.stderr.on('data', d => process.stderr.write(d));
 
-  // On dedup miss (exit 2) we fall back to the standard AI playlist
-  // path. Spawn generate_playlist.js and let it run as if it were
-  // a normal batch.
   child.on('exit', (code, signal) => {
     if (code === 2 && !signal) {
-      log(`scene_fetch exited with dedup miss (code=2) for scene="${scene}" — falling back to generate_playlist.js`);
-      // Pick a sensible batch key for the fallback. Use 'morning' /
-      // 'evening' based on the scene's typical time slot; otherwise
-      // 'manual'. The vibe prompt in generate_playlist is keyed off
-      // DJ_BATCH, so this preserves the morning/evening personality.
-      const fallbackBatch = scene === 'morning' ? 'morning' : scene === 'night' ? 'evening' : 'manual';
-      startJob(fallbackBatch, persona);
+      // Strict pool-only mode: do NOT fall back to legacy non-pool generate_playlist.js.
+      // Existing pool playback stays intact.
+      log(`scene_fetch dedup miss (code=2) for scene="${scene}" pool="${pool || 'auto'}" — keeping existing pool intact`);
+      attachExitHandler(child, { kind: 'scene-fetch', batch: 'scene-fetch', scene, persona })(0, null);
       return;
     }
     if (code === 0 && !signal) {
-      // Scene-fetch successfully downloaded an NCM playlist. Turn those
-      // freshly downloaded songs into a stitched playlist that /api/esp
-      // can serve — without this step the songs sit on disk but the
-      // ESP keeps playing whatever playlist was current before (often
-      // a stale morning 川川 playlist when the user just triggered
-      // "sport" mid-day). Fire-and-forget so attachExitHandler can
-      // mark the job done in the UI immediately; the build runs in
-      // the background and updates current.json when finished.
-      log(`scene_fetch succeeded for scene="${scene}" — spawning build_playlist_from_result.js`);
+      log(`scene_fetch succeeded for scene="${scene}" pool="${pool || 'auto'}" — spawning build_playlist_from_result.js`);
       const build = spawn(process.execPath, [BUILD_FROM_RESULT_SCRIPT], {
         env: {
           ...process.env,
+          DJ_TARGET_POOL: pool || '',
           DJ_PROGRESS_FILE: STATE_FILE,
         },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -310,16 +300,11 @@ function tick() {
     // pre-date the scene-timer work.
     const state = queue.readState();
     const persona = state.pending_persona || null;
-    const scene = state.pending_scene || null;
-    if (scene) log(`Trigger consumed: ${trig.batch} (created ${trig.at}) scene=${scene} persona=${persona || 'random'}`);
-    else if (persona) log(`Trigger consumed: ${trig.batch} (created ${trig.at}) persona=${persona}`);
-    else log(`Trigger consumed: ${trig.batch} (created ${trig.at}) persona=random`);
+    const scene = state.pending_scene || (trig.batch === 'morning' ? 'morning' : 'night');
+    const pool = state.pending_pool || null;
+    log(`Trigger consumed: ${trig.batch} (created ${trig.at}) scene=${scene} pool=${pool || 'auto'} persona=${persona || 'random'}`);
 
-    if (scene) {
-      startSceneFetchJob(scene, persona);
-    } else {
-      startJob(trig.batch, persona);
-    }
+    startSceneFetchJob(scene, persona, pool);
   }
 }
 
